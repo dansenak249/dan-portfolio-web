@@ -16,13 +16,15 @@
 //                                category map so a rename never unlinks a service.
 //                                serviceName is the harvested title, kept so the
 //                                dashboard can show which listing a row is)
-//   vgsd:reviews:<serviceID> -> JSON { serviceID, artistUserID, count, reviews, fetchedAt }
+//   vgsd:reviews:<serviceID> -> compact JSON (see reviewCodec.js); readers get
+//                               { serviceID, artistUserID, count, reviews, fetchedAt }
 //   vgsd:meta:<serviceID>    -> JSON { serviceID, artistUserID, count, fetchedAt } (lightweight)
 //
 // The watchlist is NOT seeded with defaults (empty is a valid state); the user
 // declares services manually in the dashboard.
 
 import { Redis } from '@upstash/redis'
+import { encodeRecord, decodeRecord } from './reviewCodec'
 
 const NS = 'vgsd'
 
@@ -39,11 +41,12 @@ const redis = HAS_KV
 
 const SERVICES_KEY = `${NS}:services`
 const CATEGORIES_KEY = `${NS}:categories`
-const reviewsKey = (serviceID) => `${NS}:reviews:${serviceID}`
-const metaKey = (serviceID) => `${NS}:meta:${serviceID}`
+// Exported for storage.js, which sweeps these keys by prefix.
+export const reviewsKey = (serviceID) => `${NS}:reviews:${serviceID}`
+export const metaKey = (serviceID) => `${NS}:meta:${serviceID}`
 const artistKey = (userID) => `${NS}:artist:${userID}`
 
-function ensureRedis() {
+export function ensureRedis() {
   if (!redis) {
     throw new Error(
       'Upstash Redis is not configured (missing KV_REST_API_URL / KV_REST_API_TOKEN)'
@@ -54,7 +57,7 @@ function ensureRedis() {
 
 // Upstash auto-parses JSON object values, but a value written as a raw string
 // comes back as a string — tolerate both.
-function parseMaybe(value) {
+export function parseMaybe(value) {
   if (value == null) return null
   return typeof value === 'string' ? JSON.parse(value) : value
 }
@@ -197,9 +200,11 @@ export async function setCachedReviews(serviceID, payload, fetchedAt) {
     // changed, which is what lets an unchanged service be skipped instead of
     // re-fetched and re-written.
     sourceTotalReviews: payload.sourceTotalReviews ?? null,
-    ...windows,
   }
-  await r.set(reviewsKey(serviceID), JSON.stringify(record))
+  // Stored compact (see reviewCodec.js). The windows are NOT written here any
+  // more: the meta record below carries them and is what every reader of them
+  // uses, so a second copy on the heavy record was pure storage cost.
+  await r.set(reviewsKey(serviceID), JSON.stringify(encodeRecord(record)))
   // Lightweight meta lets the dashboard show freshness without loading reviews.
   await r.set(
     metaKey(serviceID),
@@ -225,7 +230,7 @@ export async function setCachedReviews(serviceID, payload, fetchedAt) {
  */
 export async function getCachedReviews(serviceID) {
   const stored = parseMaybe(await ensureRedis().get(reviewsKey(serviceID)))
-  return stored && typeof stored === 'object' ? stored : null
+  return stored && typeof stored === 'object' ? decodeRecord(stored) : null
 }
 
 /**
@@ -242,7 +247,7 @@ export async function getCachedReviewsMany(serviceIDs) {
   const values = await ensureRedis().mget(...ids.map(reviewsKey))
   ids.forEach((id, i) => {
     const v = parseMaybe(values[i])
-    out[id] = v && typeof v === 'object' ? v : null
+    out[id] = v && typeof v === 'object' ? decodeRecord(v) : null
   })
   return out
 }

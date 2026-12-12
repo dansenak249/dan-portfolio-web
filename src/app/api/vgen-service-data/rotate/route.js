@@ -4,7 +4,8 @@
 // GET  -> the current rotation state, for the dashboard to display
 //
 // Categories ticked "auto" in the map are refreshed in order: crawl the listing,
-// then pull reviews, then move to the next one; after the last, start again.
+// then pull reviews, then move to the next one; after the last, run one 'sweep'
+// phase that deletes review records no census holds any more, and start again.
 //
 // WHY A TICK RATHER THAN A JOB: nothing here waits for or detects "finished".
 // Every call reads the persisted position, does ONE bounded slice, and writes the
@@ -36,6 +37,7 @@ import {
   acquireFetchLock,
   releaseFetchLock,
 } from '@/lib/vgenServiceData/store'
+import { purgeOrphans } from '@/lib/vgenServiceData/storage'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -48,6 +50,10 @@ const NO_STORE = { 'Cache-Control': 'no-store' }
 // than queueing behind each other, and a tick that died without releasing is
 // simply renewed by the next one instead of blocking the rotation for a TTL.
 const ROTATION_HOLDER = 'rotation'
+
+// The sweep runs in-process rather than as a sub-call, so it gets most of the
+// tick's 60 s; an unfinished sweep resumes from its cursor on the next tick.
+const SWEEP_BUDGET_MS = 40000
 
 function isAuthorized(request) {
   const secret = process.env.VGEN_COLLECT_SECRET
@@ -156,8 +162,9 @@ export function resolvePosition(list, prev) {
   }
   if (index === -1) index = 0
   // Shop has no reviews phase; a stored one would send a product category to
-  // the commission review endpoint.
-  if (list[index] && list[index].market === 'shop') phase = 'census'
+  // the commission review endpoint. 'sweep' is category-independent, so it
+  // survives landing on a Shop entry.
+  if (list[index] && list[index].market === 'shop' && phase === 'reviews') phase = 'census'
   return { index, phase, lastDoneKey }
 }
 
@@ -240,15 +247,39 @@ export async function POST(request) {
     let advanced = false
     let detail = null
 
+    let sweepCursor = (prev && prev.sweepCursor) || '0'
+
     const finish = () => {
       lastDoneKey = current.key
       index = (index + 1) % list.length
       phase = 'census'
       advanced = true
-      if (index === 0) cycles++
+      if (index === 0) {
+        cycles++
+        // A full cycle is exactly when the census sets have all been rebuilt,
+        // so it is when the listings that fell out of them can be let go.
+        phase = 'sweep'
+        sweepCursor = '0'
+      }
     }
 
-    if (phase === 'census') {
+    if (phase === 'sweep') {
+      // Once per cycle, delete review/meta records of listings no census holds
+      // any more. Without this they pile up forever: that is what filled the
+      // database to its cap in October 2026.
+      //
+      // A failed sweep is skipped, not retried: the position would otherwise
+      // never move again, and stopping all refreshes to protect free space is
+      // the worse trade. The next cycle tries again.
+      try {
+        detail = await purgeOrphans({ cursor: sweepCursor, budgetMs: SWEEP_BUDGET_MS })
+        sweepCursor = detail.cursor
+        if (detail.done) phase = 'census'
+      } catch (error) {
+        detail = { done: true, skipped: true, error: error instanceof Error ? error.message : String(error) }
+        phase = 'census'
+      }
+    } else if (phase === 'census') {
       detail = await callSlice(
         request,
         isShop
@@ -285,9 +316,13 @@ export async function POST(request) {
       phase,
       cycles,
       lastDoneKey,
+      ...(phase === 'sweep' ? { sweepCursor } : {}),
       startedAt: (prev && prev.startedAt) || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
-      lastNote: 'Ran ' + ranPhase + ' for ' + current.label,
+      lastNote:
+        ranPhase === 'sweep'
+          ? 'Swept orphaned review records (' + ((detail && detail.deleted) || 0) + ' deleted)'
+          : 'Ran ' + ranPhase + ' for ' + current.label,
     }
     await setRotation(state)
 

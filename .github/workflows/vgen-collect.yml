@@ -30,6 +30,9 @@ on:
     - cron: "7 * * * *"
     - cron: "27 * * * *"
     - cron: "47 * * * *"
+    # Weekly slot for the keepalive job below. The two jobs above also run on it;
+    # both already tolerate an extra trigger.
+    - cron: "37 4 * * 0"
   # Manual "Run workflow" button in the Actions tab, for testing.
   workflow_dispatch:
     inputs:
@@ -189,3 +192,31 @@ jobs:
             echo "No tick succeeded."
             exit 1
           fi
+
+  # ---- keepalive -------------------------------------------------------------
+  # GitHub disables scheduled workflows in a repo with no activity for 60 days.
+  # That happened on 2026-11-17 (no commit since 2026-09-19), and since a
+  # disabled workflow stays disabled until someone re-enables it by hand, both
+  # collectors above stopped for good without any visible error.
+  #
+  # Re-enabling the workflow through the API counts as activity, so doing it
+  # weekly keeps the schedule alive without dummy commits. It only uses the
+  # job's own GITHUB_TOKEN; no extra secret is needed.
+  keepalive:
+    if: github.event.schedule == '37 4 * * 0'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Re-enable this workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          curl --fail-with-body --silent --show-error \
+            -X PUT \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${REPO}/actions/workflows/vgen-collect.yml/enable"
+          echo "Workflow re-enabled; the 60-day inactivity clock is reset."
