@@ -208,15 +208,19 @@ jobs:
     permissions:
       actions: write
     steps:
-      - name: Re-enable this workflow
+      - name: Re-enable the scheduled workflows
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          curl --fail-with-body --silent --show-error \
-            -X PUT \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${REPO}/actions/workflows/vgen-collect.yml/enable"
-          echo "Workflow re-enabled; the 60-day inactivity clock is reset."
+          # Every scheduled workflow in the repo, not just this one: the weekly
+          # report would otherwise be disabled by the same 60-day rule.
+          for wf in vgen-collect.yml weekly-report.yml; do
+            curl --fail-with-body --silent --show-error \
+              -X PUT \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${REPO}/actions/workflows/${wf}/enable"
+            echo "${wf} re-enabled; its 60-day inactivity clock is reset."
+          done

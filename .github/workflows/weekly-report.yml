@@ -1,0 +1,84 @@
+name: VGen Weekly Report
+
+# Emails last week's completed orders and top 5 artists for one category every
+# Monday morning (Vietnam time). See scripts/weekly-category-report.mjs.
+#
+# Reads VGen directly and never touches Upstash, so it costs nothing against the
+# Redis command budget.
+#
+# Required repository secrets:
+#   GMAIL_USER          the Gmail address that sends the report
+#   GMAIL_APP_PASSWORD  a Google App Password for that address (NOT the normal password)
+# Optional:
+#   REPORT_TO           recipient; defaults to GMAIL_USER
+
+on:
+  schedule:
+    # FOUR chances, not one. GitHub drops scheduled slots at random on this repo
+    # (see vgen-collect.yml), and a weekly job that misses its only slot is silent
+    # for a whole week. The guard step below makes sure only the first one that
+    # actually runs sends an email. 00:00 UTC is 07:00 in Vietnam.
+    - cron: "0 0 * * 1"
+    - cron: "20 0 * * 1"
+    - cron: "40 0 * * 1"
+    - cron: "5 1 * * 1"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Print the report in the log without sending the email"
+        type: boolean
+        default: true
+
+concurrency:
+  group: vgen-weekly-report
+  cancel-in-progress: false
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Skip if this week's report already went out
+        id: guard
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          today=$(date -u +%Y-%m-%d)
+          sent=$(gh run list --repo "${{ github.repository }}" --workflow weekly-report.yml \
+            --event schedule --status success --created ">=${today}" --json databaseId --jq 'length')
+          if [ "${sent}" -gt 0 ]; then
+            echo "Already sent today; skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.guard.outputs.skip != 'true'
+
+      - uses: actions/setup-node@v4
+        if: steps.guard.outputs.skip != 'true'
+        with:
+          node-version: "20"
+
+      - name: Build and send the report
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          REPORT_TO: ${{ secrets.REPORT_TO }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          # Only nodemailer is needed, so it is installed next to a copy of the
+          # script rather than pulling the whole Next.js dependency tree.
+          work="${RUNNER_TEMP}/report"
+          mkdir -p "${work}"
+          cp scripts/weekly-category-report.mjs "${work}/"
+          cd "${work}"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund nodemailer@6.9.16 >/dev/null
+          node weekly-category-report.mjs
