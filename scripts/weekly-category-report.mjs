@@ -259,19 +259,34 @@ function buildReport({ start, end, total, ranked, scanned, listed, errors }) {
   return { subject, text: textLines.join('\n'), html }
 }
 
+// Gmail's SMTP login accepts a bare username, so a secret saved as "name"
+// instead of "name@gmail.com" signs in fine and then fails as a recipient.
+function asAddress(value) {
+  const trimmed = String(value || '').trim()
+  if (!trimmed) return ''
+  return trimmed.includes('@') ? trimmed : `${trimmed}@gmail.com`
+}
+
+function masked(address) {
+  const [name, domain] = address.split('@')
+  return `${name.slice(0, 2)}***@${domain}`
+}
+
 async function sendMail(report) {
-  const user = process.env.GMAIL_USER
-  const pass = process.env.GMAIL_APP_PASSWORD
+  const user = asAddress(process.env.GMAIL_USER)
+  const pass = String(process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '')
   if (!user || !pass) throw new Error('GMAIL_USER and GMAIL_APP_PASSWORD must be set to send the email.')
+  const to = asAddress(process.env.REPORT_TO) || user
   const { default: nodemailer } = await import('nodemailer')
   const transport = nodemailer.createTransport({ host: 'smtp.gmail.com', port: 465, secure: true, auth: { user, pass } })
   await transport.sendMail({
     from: `VGen Weekly <${user}>`,
-    to: process.env.REPORT_TO || user,
+    to,
     subject: report.subject,
     text: report.text,
     html: report.html,
   })
+  return to
 }
 
 async function main() {
@@ -298,8 +313,8 @@ async function main() {
     console.log(`Dry run: email not sent. HTML preview written to ${out}`)
     return
   }
-  await sendMail(report)
-  console.log(`Email sent to ${process.env.REPORT_TO || process.env.GMAIL_USER}`)
+  const to = await sendMail(report)
+  console.log(`Email sent to ${masked(to)}`)
 }
 
 main().catch((error) => {
