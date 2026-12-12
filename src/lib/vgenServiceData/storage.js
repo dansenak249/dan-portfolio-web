@@ -208,6 +208,59 @@ export async function purgeOrphans(options = {}) {
   }
 }
 
+// A backup page must fit in one HTTP response, and Vercel caps a function's
+// response body at 4.5 MB.
+const DUMP_MAX_BYTES = 3000000
+const DUMP_SCAN_COUNT = 100
+const DUMP_READ_BATCH = 10
+
+/**
+ * Read-only export of every key matching `match`, one page per call, for taking
+ * a backup before anything destructive runs.
+ *
+ * A page can end part-way through a SCAN page when it hits the byte cap, so the
+ * position is { cursor, skip }: re-scan `cursor` and drop the first `skip` keys.
+ * That is only exact while the keyspace holds still - which it does whenever the
+ * database is at its cap, since every write is refused.
+ *
+ * Values come back parsed (the client auto-deserialises JSON). Every value here
+ * was written with JSON.stringify, so restoring is SET key JSON.stringify(v).
+ * @param {{ match: string, cursor?: string, skip?: number, budgetMs?: number }} options
+ */
+export async function dumpKeys(options) {
+  const budgetMs = options.budgetMs ?? DEFAULT_BUDGET_MS
+  const started = Date.now()
+  const r = ensureRedis()
+  const entries = []
+  let bytes = 0
+  let cursor = options.cursor || '0'
+  let skip = Math.max(0, Number(options.skip) || 0)
+
+  for (;;) {
+    const page = await scanPage(cursor, options.match, DUMP_SCAN_COUNT)
+    const keys = page.keys.slice(skip)
+    for (let i = 0; i < keys.length; i += DUMP_READ_BATCH) {
+      const batch = keys.slice(i, i + DUMP_READ_BATCH)
+      const values = await r.mget(...batch)
+      batch.forEach((k, j) => {
+        const entry = { k, v: values[j] }
+        bytes += JSON.stringify(entry).length
+        entries.push(entry)
+      })
+      const full = bytes >= DUMP_MAX_BYTES || Date.now() - started >= budgetMs
+      if (full && i + DUMP_READ_BATCH < keys.length) {
+        return { entries, done: false, cursor, skip: skip + i + DUMP_READ_BATCH, bytes }
+      }
+    }
+    cursor = page.next
+    skip = 0
+    if (cursor === '0') return { entries, done: true, cursor, skip, bytes }
+    if (bytes >= DUMP_MAX_BYTES || Date.now() - started >= budgetMs) {
+      return { entries, done: false, cursor, skip, bytes }
+    }
+  }
+}
+
 /**
  * Rewrite review records still in the verbose shape into the compact one.
  * Idempotent and resumable: a record already compact is left alone, so a page

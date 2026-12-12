@@ -3,6 +3,9 @@
 // GET                                   -> read-only report: estimated MB per
 //                                          key group, orphan counts, and how much
 //                                          of the review cache is compact yet
+// GET ?backup=<pattern>&cursor=&skip=   -> read-only backup page: { entries:
+//                                          [{ k, v }], done, cursor, skip } for
+//                                          every key matching the SCAN pattern
 // POST { action: 'purge-orphans', cursor?, dryRun? }
 //                                       -> delete review/meta records no census
 //                                          references (DESTRUCTIVE)
@@ -22,7 +25,7 @@
 
 import { timingSafeEqual } from 'node:crypto'
 import { NextResponse } from 'next/server'
-import { storageReport, purgeOrphans, compactReviews } from '@/lib/vgenServiceData/storage'
+import { storageReport, purgeOrphans, compactReviews, dumpKeys } from '@/lib/vgenServiceData/storage'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -58,10 +61,16 @@ function failure(label, error) {
 
 export async function GET(request) {
   if (!isAuthorized(request)) return unauthorized()
+  const params = new URL(request.url).searchParams
+  const match = params.get('backup')
   try {
+    if (match) {
+      const page = await dumpKeys({ match, cursor: params.get('cursor') || '0', skip: params.get('skip') })
+      return reply({ ok: true, match, ...page })
+    }
     return reply({ ok: true, ...(await storageReport()) })
   } catch (error) {
-    return failure('Storage report', error)
+    return failure(match ? 'Backup' : 'Storage report', error)
   }
 }
 
